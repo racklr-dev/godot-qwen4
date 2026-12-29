@@ -1,0 +1,60 @@
+# configs/godot4.yaml — LoRA/QLoRA recipe for finetuning Qwen4-35B-A3B on GDScript (Godot 4).
+# Schema per holon/jolt-finetune.md. Swap `model`/`target_modules` for other Qwen4 domains.
+#
+# STATUS: template. The `target_modules` list is the important, domain-specific part —
+# it is the Tier-2 set for Qwen4's hybrid Gated-DeltaNet (GDN) architecture. Omitting
+# in_proj_qkv/z/a/b and out_proj leaves all ~30 GDN linear-attention layers untrained;
+# a generic LoRA config silently misses them.
+
+model: qwen4-35b-a3b
+
+# Base weights MUST be a finetunable precision (4-bit NF4 / 8-bit / BF16).
+# The local UD-IQ2_XS (~2-bit) is inference-only — too low to finetune. See README constraint 3.
+base:
+  path: models/Qwen4-35B-A3B-BF16.gguf   # TODO: obtain; IQ2_XS will not work
+  quant: none                            # QLoRA base quant (nf4 / q8 / bf16)
+
+lora:
+  r: 16
+  alpha: 32
+  dropout: 0.05
+  # Tier-2 target modules for Qwen4 (GDN trunk + attention + shared MoE expert).
+  target_modules:
+    # --- Gated DeltaNet linear-attention trunk (the layers generic LoRA misses) ---
+    - in_proj_qkv
+    - in_proj_z
+    - in_proj_a
+    - in_proj_b
+    - out_proj
+    # --- standard self-attention ---
+    - q_proj
+    - k_proj
+    - v_proj
+    - o_proj
+    # --- shared MoE expert (A3B = 3B active; expert FFNs) ---
+    - shared_expert.gate_proj
+    - shared_expert.up_proj
+    - shared_expert.down_proj
+
+training:
+  max_seq_len: 1024
+  packing: false
+  batch_size: 1
+  grad_accum: 4
+  lr: 2.0e-4
+  epochs: 3
+  # halo strix feasibility is unverified for 35B-A3B QLoRA (~64GB usable unified).
+  # Measure before assuming it fits. See README constraint 4 / roadmap P5.
+
+eval:
+  # Domain checker, not an LLM judge (godot-dodo + jolt-finetune.md methodology).
+  checker: godot.headless-parse     # headless Godot 4 script parse/validate
+  held_out: data/eval/godot4_holdout.jsonl
+  promote_when:
+    script_parse_rate: ">= 0.95"    # jolt-finetune.md: 78% -> 98% with engine validation
+    held_out_pass:   ">= 0.85"      # jolt-finetune.md: 68% -> 88%
+
+export:
+  format: gguf                      # merge LoRA -> GGUF for llama.cpp / Godot
+  out: runs/godot4_lora/godot4-Qwen4-35B-A3B-f16.gguf
+  serve: llama-server               # or a Godot 4 llama.cpp plugin (godot-QwenDo style)

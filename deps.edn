@@ -1,0 +1,36 @@
+{:jolt/min-version "0.8.37"
+
+ ;; jolt.gpu.backprop lives on racklr-dev/jolt `feat/gpu-backprop` (the backprop PR is
+ ;; not yet on jolt-lang main). Run this project on a jolt build from that branch, or
+ ;; from main once it lands. jolt.gpu is stdlib, not a library dep — there is no
+ ;; deps.edn entry for it. The finetune path is jolt-autograd (jolt-native, no Python).
+
+ :paths ["src" "resources"]
+
+ :deps {
+   ;; JSON: dataset JSONL + config interchange.
+   org.clojure/data.json {:mvn/version "2.5.0"}
+   ;; jolt-autograd — jolt-native autograd + finetune library (racklr-dev/jolt-autograd).
+   ;; The jolt-native finetune backend (godot.qwen4.train) drives jolt.autograd.finetune;
+   ;; no Python gradient step. Local dev resolves the sibling checkout; for racklr-dev use
+   ;; {:git/url "https://github.com/racklr-dev/jolt-autograd.git" :git/sha "PIN-ME"}.
+   jolt.autograd/jolt.autograd {:git/url "https://github.com/racklr-dev/jolt-autograd.git" :git/sha "a016ec315b6cf239d2b0b021c3855f9c2799c20f"}
+
+   ;; jolt-rocm — the ROCm FFI (hipMalloc / hipBLAS / hiprtc) that shims jolt.gpu on
+   ;; AMD (halo strix gfx1151). It is a *runtime* backend for halo strix, not needed on
+   ;; a GPU-less dev box, so it is commented here to keep deps.edn resolvable anywhere.
+   ;; On halo strix, uncomment and pin the sha you track (note: jolt-rocm itself depends
+   ;; on a sibling `tbd {:local/root "../tbd"}`, so it must sit beside a tbd checkout):
+   ;;
+   ;; racklr-dev/jolt-rocm
+   ;; {:git/url "https://github.com/racklr-dev/jolt-rocm.git"
+   ;;  :git/sha "PIN-ME"}
+
+   ;; NOTE — finetuning backend: `distilla` / `jolt train` does not exist yet. The realistic train path is a QLoRA
+   ;; subprocess bridge (Unsloth / axolotl / HF-PEFT), wired in godot.qwen4.train as a
+   ;; pluggable backend. See README "Hard constraints" + "Finetuning backend".
+   }
+
+ :aliases {:run  {:main-opts ["-m" "godot.qwen4.core"]}
+           :test {:extra-paths ["test"]
+                  :main-opts ["-m" "godot.qwen4.testrunner"]}}}
