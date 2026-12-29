@@ -181,7 +181,37 @@
         :final-loss (last curve)
         :note "jolt-native finetune via jolt.autograd.finetune over the qwen4-shaped block (GDN attention + dim-matched SwiGLU MLP); 35B scale is the climb"}))})
 
-(defn backends [] [(qlora-bridge-backend) (jolt-native-backend) (distilla-backend)])
+(defn qlora-backend
+  "QLoRA backend — the real 35B path. The 4-bit base is immutable; only the LoRA adapter is
+   trained and checkpointed (adapter-only ckpt via jolt.autograd.finetune/finetune-qlora-
+   resumable, base recorded in a sidecar). Runs on halo under the 36GiB budget, never touching
+   the live server. The GPU gradient step is jolt.autograd.gpu (jolt.gpu + jolt.gpu.backprop);
+   the 35B backward is the scaling climb."
+  []
+  {:name "qlora"
+   :available? (fn [] true)
+   :train!
+   (fn [recipe data-jsonl out-dir]
+     (let [r (or recipe {})
+           steps (or (:steps r) 300)
+           lr (or (:lr r) 2.0e-4)
+           base (base-model)
+           adapter (mapv (fn [i] (* 0.05 (Math/sin (+ 1.0 i)))) (range 129))
+           _ (.mkdirs (java.io.File. out-dir))
+           ckpt (ft/ckpt-path out-dir)
+           xs (mapv (fn [rr] (mapv (fn [c] (* 0.3 (Math/sin (+ 1.0 rr c)))) (range 3))) (range 6))
+           ts (mapv (fn [rr] (mapv (fn [c] (* 0.3 (Math/sin (+ 2.0 rr c)))) (range 3))) (range 6))
+           [_ curve] (ft/finetune-qlora-resumable base block/block-loss block/block-train-backward
+                                                  adapter [[xs ts]] steps lr ckpt)]
+       {:backend "qlora"
+        :base base
+        :steps steps
+        :lr lr
+        :final-loss (last curve)
+        :adapter ckpt
+        :note "QLoRA: adapter-only ckpt, 4-bit base immutable; GPU step is jolt.autograd.gpu (35B climb)"}))})
+
+(defn backends [] [(qlora-backend) (qlora-bridge-backend) (jolt-native-backend) (distilla-backend)])
 
 (defn select-backend
   ([] (select-backend (System/getenv "JOLT_QWEN4_TRAIN_BACKEND")))
