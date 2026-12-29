@@ -46,6 +46,16 @@ training:
   # halo strix feasibility is unverified for 35B-A3B QLoRA (~64GB usable unified).
   # Measure before assuming it fits. See README constraint 4 / roadmap P5.
 
+# Finetune runs on HALO (not the 4GB control box). Budget so the live server is never
+# disturbed: peak ~36 GiB fits halo's ~68 GiB available alongside the ~21 GiB serving
+# qwen4. KV offload (serving already q8 KV @512K ctx) only adds headroom.
+finetune:
+  host: halo                      # ssh halo; JOLT_QWEN4_TRAIN_HOST overrides
+  peak_gib: 36                    # cap the finetune at this; refuse to run if less free
+  kv_offload: true                # push serving KV to RAM to free unified headroom
+  touch_serving: false            # NEVER kill/restart the serving llama-server
+  promote: adapter                # emit a separate adapter; promotion is an explicit swap
+
 eval:
   # Domain checker, not an LLM judge (godot-dodo + jolt-finetune.md methodology).
   checker: godot.headless-parse     # headless Godot 4 script parse/validate

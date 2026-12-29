@@ -44,7 +44,34 @@
 
 (defn train-host
   "Optional ssh host holding the trainer + model + GPU (e.g. halo-box); nil = run locally."
-  [] (env-or "JOLT_QWEN4_TRAIN_HOST" nil))
+  [] (env-or "JOLT_QWEN4_TRAIN_HOST" "halo"))
+
+;; Finetune budget: the run happens on HALO and must not disturb the live server.
+;; peak_gib caps the finetune; budget-ok? refuses to start if the host has less free.
+(def finetune-budget {:peak-gib 36 :kv-offload true :touch-serving false :promote :adapter})
+
+(defn host-available-gib
+  "MemAvailable (GiB) on the train host (ssh), or nil if unreachable."
+  []
+  (let [host (train-host)]
+    (when host
+      (try
+        (let [p (.start (ProcessBuilder. (into-array String
+                                         ["ssh" "-o" "BatchMode=yes" host "cat" "/proc/meminfo"])))
+              out (slurp (.getInputStream p))
+              _ (.waitFor p)
+              line (first (keep (fn [l] (when (str/starts-with? l "MemAvailable") l))
+                                (str/split-lines (str out))))]
+          (when line
+            (/ (Integer/parseInt (second (str/split line #"\s+"))) 1048576)))
+        (catch Throwable _ nil)))))
+
+(defn budget-ok?
+  "True when the train host has at least :peak-gib free for the finetune. The live
+   serving qwen4 (~21 GiB) stays resident; we never kill/restart it (:touch-serving)."
+  []
+  (let [avail (host-available-gib)]
+    (if (nil? avail) false (>= avail (:peak-gib finetune-budget)))))
 
 (defn trainer-command
   "PURE: build the qlora_finetune.py invocation from a recipe map (testable)."
