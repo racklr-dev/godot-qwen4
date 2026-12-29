@@ -14,7 +14,7 @@
    ;; The jolt-native finetune backend (godot.qwen4.train) drives jolt.autograd.finetune;
    ;; no Python gradient step. Local dev resolves the sibling checkout; for racklr-dev use
    ;; {:git/url "https://github.com/racklr-dev/jolt-autograd.git" :git/sha "PIN-ME"}.
-   jolt.autograd/jolt.autograd {:git/url "https://github.com/racklr-dev/jolt-autograd.git" :git/sha "a2d1f1adc056b3e61ff83738ad63a62aac39037b"}
+   jolt.autograd/jolt.autograd {:git/url "https://github.com/racklr-dev/jolt-autograd.git" :git/sha "35baef551409637443a16f1d33817e73a1d369c1"}
 
    ;; jolt-rocm — the ROCm FFI (hipMalloc / hipBLAS / hiprtc) that shims jolt.gpu on
    ;; AMD (halo strix gfx1151). It is a *runtime* backend for halo strix, not needed on
