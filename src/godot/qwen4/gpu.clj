@@ -1,118 +1,104 @@
 (ns godot.qwen4.gpu
-  "GPU access for godot-qwen4. **jolt.gpu is the API; jolt-rocm shims it on AMD.**
-
-  jolt.gpu (stdlib on jolt main) is FORWARD-ONLY: buffers, matmul (jolt.gpu.matrix
-  mm!/mv!/rk!), custom kernels (compile-kernel) over Vulkan/SPIR-V + Metal. No
-  backward, no optimizer. jolt-rocm (racklr-dev/jolt-rocm) is a ROCm FFI
-  (hipMalloc / hipBLAS sgemm / hiprtc kernels), also forward-only.
-
-  On halo strix (AMD gfx1151) the ROCm shim below serves the jolt.gpu call surface via
-  ROCm, so forward ops run natively on AMD; when jolt.gpu lands backward/training the
-  shim follows (swap what we can).
-
-    swaps now (forward):  buffer      -> jolt.rocm alloc!/copy-h2d!/copy-d2h!
-                          mm! / mm    -> jolt.rocm gemm!  (hipBLAS sgemm)
-                          mv! / rk!   -> hipBLAS gemv/ger/syrk (small jolt-rocm addns)
-    gap:                  compile-kernel -> jolt.rocm kernel! (hiprtc) EXISTS, but
-                          jolt.gpu lowers kernels to SPIR-V/MSL (jolt.gpu.spirv/msl),
-                          not HIP. A HIP printer (ROCm analogue of spirv.clj) is the
-                          real build task before custom kernels run on ROCm.
-    unavailable:          backward / optimizer (jolt.gpu is forward-only). Finetuning
-                          the gradient step lives in a QLoRA backend (see train.clj),
-                          NOT here.
-
-  STATUS: STUB. The interface + ROCm mapping are sketched against the real jolt.rocm
-  API (alloc!/free!/copy-h2d!/copy-d2h!/gemm!/kernel!). Not yet validated on hardware.
-  TODO: matrix layout (jolt.gpu row-major vs hipBLAS column-major — C=A·B row-major
-  needs the C'=B'·A' transpose trick), fp32 parity vs CPU, host pinned buffers."
+  "GPU access for godot-qwen4. jolt.gpu is the API; jolt-rocm shims it on AMD.
+  Forward-only here; the gradient step lives in godot.qwen4.real via jolt.gpu.backprop.
+  Handle: {:backend :rocm|:jolt.gpu :shape [m n] ...} with :upload! :download :matmul!."
   (:require [clojure.string :as str]))
 
-;; --- guarded optional deps: this ns loads on a GPU-less dev box too ---
 (def ^:private gpu-ok
   (try (require '[jolt.gpu :as gpu] '[jolt.gpu.matrix :as gmat]) true (catch Throwable _ false)))
 (def ^:private rocm-ok
-  (try (require '[jolt.rocm :as rocm]) true (catch Throwable _ false)))
+  (try (require '[jolt.rocm :as rocm] '[jolt.ffi :as ffi]) true (catch Throwable _ false)))
 
 (defn gpu-available? [] gpu-ok)
 (defn rocm-available? [] rocm-ok)
+(defn- backend-up? [b] (try (boolean ((:available? b))) (catch Throwable _ false)))
 
-(defn- backend-up?
-  "Call a backend's :available? thunk, swallowing errors — a missing ROCm/Vulkan lib
-   should read as 'not available', not crash the diagnostic."
-  [b] (try (boolean ((:available? b))) (catch Throwable _ false)))
+(def ^:private byte-array-class (type (byte-array 0)))
+(defn- bytes? [x] (instance? byte-array-class x))
+(defn- flat [data] (if (sequential? (first data)) (mapcat identity data) (vec data)))
+(defn- shape-of [data]
+  (if (sequential? (first data)) [(count data) (count (first data))] [(count data)]))
+(defn- flat->2d [v [m n]]
+  (let [v (vec v)] (mapv (fn [i] (subvec v (* i n) (* (inc i) n))) (range m))))
+(defn- bytes->f32-le [^bytes b n]
+  (let [bb (java.nio.ByteBuffer/wrap b)]
+    (.order bb java.nio.ByteOrder/LITTLE_ENDIAN)
+    (mapv (fn [_] (double (.getFloat bb))) (range n))))
 
-;; A backend is a plain map of fns (stub-friendly; no protocol machinery):
-;;   {:name str
-;;    :available? (fn [] boolean)
-;;    :upload!    (fn [^bytes host nbytes] -> dev-handle {:ptr :nbytes :shape})
-;;    :download   (fn [dev-handle nbytes] -> ^bytes host)
-;;    :matmul!    (fn [a b c] -> c)   ; dev-handles; c := a·b, fp32; a m×k, b k×n, c m×n}
+(defn- rocm-init! []
+  (and rocm-ok (try ((requiring-resolve 'jolt.rocm/init!) "/opt/rocm/lib") true (catch Throwable _ false))))
 
-(defn jolt-gpu-backend
-  "Native jolt.gpu (Vulkan/RADV or Metal). Delegates to jolt.gpu / jolt.gpu.matrix."
-  []
-  {:name "jolt.gpu"
-   :available? (fn [] gpu-ok)
-   :upload! (fn [^bytes host nbytes]
-             ;; TODO: (gpu/buffer :float ...) + (gpu/write! ...) -> opaque jolt.gpu buffer.
-             (throw (ex-info "stub: wire upload! to jolt.gpu buffer/write!" {})))
-   :download (fn [h nbytes]
-             ;; TODO: (gpu/read h) / (gpu/->vec h).
-             (throw (ex-info "stub: wire download to jolt.gpu read" {})))
-   :matmul! (fn [a b c]
-             ;; TODO: delegate to jolt.gpu.matrix/mm! when a/b/c are jolt.gpu buffers.
-             (throw (ex-info "stub: delegate matmul! to jolt.gpu.matrix/mm!" {})))})
+(defn- rocm-upload
+  ([data] (rocm-upload data nil))
+  ([data shape]
+   (let [xs (if (bytes? data) (bytes->f32-le data (quot (alength ^bytes data) 4)) (mapv double (flat data)))
+         n  (* 4 (count xs))
+         alloc (requiring-resolve 'jolt.ffi/alloc)
+         write (requiring-resolve 'jolt.ffi/write)
+         hp (alloc (max 1 n))]
+     (dotimes [i (count xs)] (write hp :float (float (nth xs i)) (* 4 i)))
+     (let [dp ((requiring-resolve 'jolt.rocm/alloc!) n)]
+       ((requiring-resolve 'jolt.rocm/copy-h2d!) dp hp n)
+       {:backend :rocm :ptr dp :nbytes n :shape (or shape (shape-of data))}))))
 
-(defn rocm-shim-backend
-  "ROCm shim over the jolt.gpu surface, for halo strix (AMD gfx1151). Maps each op to
-   the real jolt-rocm primitive. Forward-only, like jolt.gpu."
-  []
-  {:name "jolt-rocm-shim"
-   :available?
-   (fn []
-     (try (when rocm-ok
-            ((requiring-resolve 'jolt.rocm/init!) "/opt/rocm/lib")
-            true)
-       (catch Throwable _ false)))
-   :upload!
-   (fn [^bytes host nbytes]
-     ;; Intended ROCm mapping (STUB — not wired yet):
-     ;;   hp    <- jolt.ffi/alloc + write the host bytes (pinned)
-     ;;   dptr  <- (jolt.rocm/alloc! nbytes)
-     ;;   (jolt.rocm/copy-h2d! dptr hp nbytes)
-     ;;   => {:ptr dptr :nbytes nbytes :shape ...}
-     (throw (ex-info "stub: rocm-shim upload! not wired (alloc! + copy-h2d!)" {})))
-   :download
-   (fn [{:keys [ptr]} nbytes]
-     ;; jolt.rocm copy-d2h! -> host byte array. TODO host buffer.
-     (throw (ex-info "stub: wire download via jolt.rocm copy-d2h!" {})))
-   :matmul!
-   (fn [a b c]
-     ;; c := a·b via hipBLAS sgemm. jolt.rocm gemm! signature: (gemm! c a b m n k)
-     ;; for a:m×k, b:k×n, c:m×n. CAVEAT: hipBLAS is column-major; if jolt.gpu buffers
-     ;; are row-major, compute cᵀ = bᵀ·aᵥ instead (transpose trick). VERIFY on hardware.
-     (throw (ex-info "stub: wire matmul! to jolt.rocm gemm! (hipBLAS sgemm)" {})))})
+(defn- rocm-download [h]
+  (let [n (:nbytes h) nf (quot n 4)
+        hp ((requiring-resolve 'jolt.rocm/copy-d2h!) (:ptr h) n)
+        read (requiring-resolve 'jolt.ffi/read)
+        xs (mapv (fn [i] (double (read hp :float (* 4 i)))) (range nf))]
+    (if (= 2 (count (:shape h))) (flat->2d xs (:shape h)) xs)))
 
-(defn backends
-  "All known backends, in preference order for halo strix (AMD): ROCm shim first
-   (native), then jolt.gpu Vulkan. On a non-AMD box Vulkan may win."
-  []
-  [(rocm-shim-backend) (jolt-gpu-backend)])
+(defn- rocm-matmul! [a b c]
+  (let [[m k] (:shape a) [k2 n] (:shape b)]
+    (when (not= k k2) (throw (ex-info "rocm matmul shape mismatch" {:a (:shape a) :b (:shape b)})))
+    ((requiring-resolve 'jolt.rocm/gemm!) (:ptr c) (:ptr a) (:ptr b) m n k)
+    c))
+
+(defn- jgpu-upload
+  ([data] (jgpu-upload data nil))
+  ([data shape]
+   (let [buf-fn (requiring-resolve 'jolt.gpu/buffer)
+         nested (cond (bytes? data) (let [xs (bytes->f32-le data (quot (alength ^bytes data) 4))]
+                                      (if (and shape (= 2 (count shape))) (flat->2d xs shape) xs))
+                      (sequential? (first data)) data
+                      :else (flat data))]
+     {:backend :jolt.gpu :buf (buf-fn :float nested) :shape (or shape (shape-of nested))})))
+
+(defn- jgpu-download [h]
+  ((requiring-resolve 'jolt.gpu/->vec) (:buf h)))
+
+(defn- jgpu-matmul!
+  "c := a·b in place via jolt.gpu.matrix/mm! (the [a b c] form that writes c)."
+  [a b c]
+  ((requiring-resolve 'jolt.gpu.matrix/mm!) (:buf a) (:buf b) (:buf c))
+  c)
+
+(defn rocm-shim-backend [] {:name "jolt-rocm-shim" :available? rocm-init!
+  :upload! rocm-upload :download rocm-download :matmul! rocm-matmul!})
+(defn jolt-gpu-backend [] {:name "jolt.gpu" :available? (fn [] gpu-ok)
+  :upload! jgpu-upload :download jgpu-download :matmul! jgpu-matmul!})
+(defn backends [] [(rocm-shim-backend) (jolt-gpu-backend)])
 
 (defn select-backend
-  "Pick a backend. JOLT_QWEN4_GPU=rocm|vulkan|auto (default auto: first available)."
   ([] (select-backend (System/getenv "JOLT_QWEN4_GPU")))
   ([pref]
    (let [bs (backends)]
      (case (str/lower-case (or pref "auto"))
-       "rocm"   (first (filter #(= "jolt-rocm-shim" (:name %)) bs))
+       "rocm" (first (filter #(= "jolt-rocm-shim" (:name %)) bs))
        "vulkan" (first (filter #(= "jolt.gpu" (:name %)) bs))
-       ;; auto: prefer the ROCm shim (native on halo strix AMD), fall back to jolt.gpu Vulkan
        (first (filter backend-up? bs))))))
 
-(defn status
-  "Human-readable backend availability (for diagnostics / README claims)."
-  []
-  {:jolt.gpu gpu-ok
-   :jolt-rocm rocm-ok
+(defn status []
+  {:jolt.gpu gpu-ok :jolt-rocm rocm-ok :rocm-init (boolean (rocm-init!))
    :backends (mapv (fn [b] {:name (:name b) :available? (backend-up? b)}) (backends))})
+
+(defn verify-matmul!
+  "2x3 · 3x2 through the selected backend vs a CPU reference."
+  []
+  (when-let [b (select-backend)]
+    (let [A [[1.0 2.0 3.0] [4.0 5.0 6.0]] B [[7.0 8.0] [9.0 10.0] [11.0 12.0]] C [[0.0 0.0] [0.0 0.0]]
+          ha ((:upload! b) A) hb ((:upload! b) B) hc ((:upload! b) C)
+          _ ((:matmul! b) ha hb hc) got ((:download b) hc)
+          ref [[58.0 64.0] [139.0 154.0]]
+          err (apply max (mapcat (fn [gr rr] (mapv (fn [x y] (Math/abs (- x y))) gr rr)) got ref))]
+      {:ok (< err 1e-2) :max-err err :got got :ref ref})))
