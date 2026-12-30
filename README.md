@@ -70,3 +70,25 @@ godot-qwen4/
 │       └── convert_blender.clj # blender chat → finetune JSONL
 └── test/                    # gpu shim + data tests
 ```
+
+## Measured results (halo strix, 2026-12-30)
+
+Side-by-side of base Qwen4-35B-A3B (`:8081`) vs the finetuned adapter (`:8084`) on 5 Godot eval prompts, 128 tokens each, measured per request (`bench/cmp.clj`, timing in `/tmp/bench-measure.sh`):
+
+| Prompt | Model | tok/s | Verdict (judge) |
+|---|---|---|---|
+| 2D player scene | base 70.6 / ft 44.8 | ft | ft 8 vs base 4 — complete scene+script vs truncated |
+| CharacterBody3D node | base 67.8 / ft 44.8 | ft | ft 5 vs base 3 — full move/jump/gravity vs mislabeled 2D snippet |
+| Enemy follow player | base 67.6 / ft 44.6 | base | base 7 vs ft 2 — ft answered in Unity C# (wrong engine) |
+| Random number fn | base 70.5 / ft 44.4 | ft | ft 7 vs base 4 — complete Python vs truncated C |
+| Health-changed signal | base 48.7 / ft 44.5 | base | base 8 vs ft 3 — ft drifted to mana, misstated signal propagation |
+
+Tally: **ft wins 3–2**; average scores base 5.2 vs ft 5.0. Judge is the base qwen4 itself (shared-bias caveat). The finetune is clearly more complete and on-format, but undertrained (10 steps) — it still drifts off-engine and off-topic on two prompts.
+
+## Where this goes next
+
+1. **More training, not just more data.** The corpus is 62k godot-dodo pairs; the run was 10 steps. Train to convergence (or eval-gated promotion) before judging quality.
+2. **Engine discipline in the data.** Add contrastive/negative examples and Godot-4-only answers so the model stops emitting Unity C# or wrong-version API.
+3. **Preference pairs (DPO) on the drift cases.** The two losses (#2 Unity, #4 mana) are exactly the pairs a preference pass should fix.
+4. **Independent judge.** Score with a model that isn't the base, or a rubric ensemble, to remove the shared-bias caveat.
+5. **Promotion gate.** Wire `eval.clj` (headless Godot parse/validate) so a run only ships when it beats base on the eval set.
