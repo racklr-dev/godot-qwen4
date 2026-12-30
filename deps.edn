@@ -8,6 +8,8 @@
  :paths ["src" "resources"]
 
  :deps {
+   io.github.cannotkenpute/dao-http {:git/url "https://github.com/cannotkenpute/dao-http" :git/sha "0d0630ff2a496120d3c097935b3471afcc1ab6f2"}
+
    ;; JSON: dataset JSONL + config interchange.
    org.clojure/data.json {:mvn/version "2.5.0"}
    ;; jolt-autograd — jolt-native autograd + finetune library (racklr-dev/jolt-autograd).
