@@ -29,8 +29,11 @@ Produces runs/real/finetuned-bf16.bin + ckpt.edn (a single tensor, e.g.
 mtp.layers.0.self_attn.q_proj.weight).
 
 ## 4. Merge qlora adapter into base (the specialized model)
-Stream per-tensor: read shard, W += B@A for targeted tensors, write.
-I/O-bound: ~70GB read+write, <10GB RAM, a few minutes on NVMe.
+The qlora ckpt now writes a .layout sidecar (tensor names+shapes), so the
+merge is self-describing - nothing to remember:
+  (jolt.autograd.finetune/merge-qlora! base-path ckpt out-dir layout)
+Streams per-tensor: read shard, W += B@A, write. I/O-bound: ~70GB
+read+write, <10GB RAM, a few minutes on NVMe.
 
 ## 5. Run it (AR sampler)
   JOLT_MAX_HEAP=off jolt run -m godot.qwen4.ar <prompt> <tokens>
